@@ -204,10 +204,12 @@ test("pending_add: 確認待ち・撮り直し・医療関係を記録し、カ�
   const badReason = await call("pending_add", { items: [{ path: "受信/receipt_005.jpg", reason: "なんとなく", question: "?" }] });
   assert.equal(badReason.isError, true);
   assert.match(JSON.stringify(r.errors[0]), /カード番号/);
-  // 医療関係: 画像は 整理済み/医療関係/R0003.jpeg へ移り、元の名前・医療機関名はどこにも書かない
-  assert.equal(r.added[2].moved_to, "整理済み/医療関係/R0003.jpeg");
+  // 医療関係: 画像は 整理済み/医療関係/R0003.jpeg へコピーされ、元の名前・医療機関名はどこにも書かない
+  // v0.4.3 で期待を変更: 以前は承認なしに元の画像を移していた。既定はコピーにし、元は残す（移動は v043.test.mjs）
+  assert.equal(r.added[2].moved_to, undefined);
+  assert.equal(r.added[2].copied_to, "整理済み/医療関係/R0003.jpeg");
   assert.ok(fs.existsSync(path.join(root, "整理済み", "医療関係", "R0003.jpeg")));
-  assert.ok(!fs.existsSync(path.join(inbox, "架空クリニック_領収書.jpeg")));
+  assert.ok(fs.existsSync(path.join(inbox, "架空クリニック_領収書.jpeg")));
   const csv = pendingCsv();
   assert.ok(!csv.includes("架空クリニック"));
   assert.ok(!csv.includes("診察代"));
@@ -220,9 +222,11 @@ test("pending_add: 確認待ち・撮り直し・医療関係を記録し、カ�
   const again = json(await call("pending_add", { items: [{ path: "受信/IMG_0001.jpg", reason: "読み取り", question: "もう一度" }] }));
   assert.equal(again.added.length, 0);
   assert.match(again.warnings[0].warning, /既に確認待ち/);
-  // scan_folder の対象から医療関係の画像は外れる（整理済みの中）
+  // scan_folder: 整理済みの中の控えは出ない。元の場所に残る画像には記録済みの印が付く（v0.4.3 で変更。以前は移動で消えていた）
   const scan = json(await call("scan_folder", {}));
-  assert.ok(!scan.files.some((f) => /R0003|クリニック/.test(f.path)));
+  assert.ok(!scan.files.some((f) => /R0003/.test(f.path)));
+  assert.equal(scan.files.find((f) => /クリニック/.test(f.path)).medical_recorded, "R0003");
+  assert.deepEqual(scan.files.filter((f) => f.medical_recorded).length, 1);
 });
 
 test("question_write: Muse 用の質問ファイルを書き、同じ質問は作り直さない", async () => {
