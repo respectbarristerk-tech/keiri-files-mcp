@@ -7,12 +7,12 @@
     "url": "https://github.com/respectbarristerk-tech/keiri-files-mcp",
     "source": "github"
   },
-  "version": "0.4.2",
+  "version": "0.4.3",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/respectbarristerk-tech/keiri-files-mcp/releases/download/v0.4.2/keiri-files-mcp-0.4.2.mcpb",
-      "fileSha256": "154185f2b0e770fae9904ffd7b6157c18ba984b346d5a1c2c4108967f668cb57",
+      "identifier": "https://github.com/respectbarristerk-tech/keiri-files-mcp/releases/download/v0.4.3/keiri-files-mcp-0.4.3.mcpb",
+      "fileSha256": "d03de1f20fa910f0bdb23f5ab75afcfd96d190defe7afea6ea8250636008d35d",
       "transport": {
         "type": "stdio"
       }
