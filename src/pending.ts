@@ -1,19 +1,24 @@
 // v0.4: 確認待ち（A05 レシート台帳キットのルールを移植）と、Muse との受け渡し（question_/answer_ ファイル）。
 // - 推測で確定しない。人の回答が必要なものは 整理済み/確認待ち.csv に記録し、台帳には入れない
 // - 利用者がチャットにいないとき（定時実行など）だけ、連絡用フォルダ「確認待ち」に question_<質問ID>.txt を書く
-// - 医療関係: 元の画像名・医療機関名を書かない。画像は 整理済み/医療関係/<receipt_id>.<拡張子> へ移す
+// - 医療関係: 元の画像名・医療機関名を書かない。画像は 整理済み/医療関係/<receipt_id>.<拡張子> へコピーし、元は残す。
+//   承認を得て medical_mode: "move" を指定したときだけ元の画像を移す（v0.4.3。どちらも log.csv に残す）
 // 外部通信なし・削除なし・子プロセスなし。読み書きは許可フォルダ配下のみ。
 import fs from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.js";
-import { BOM, readCsv, toLine } from "./csv.js";
+import { BOM, appendRows, readCsv, toLine } from "./csv.js";
+import { LOG_HEADER } from "./core.js";
 import { imageInfo } from "./image.js";
-import { KeiriError, displayPath, resolveSafe } from "./pathguard.js";
+import {
+  MEDICAL_DIR_NAME, MEDICAL_LOG_MODES, MEDICAL_LOG_SOURCE, MEDICAL_MODES, PENDING_FILE_NAME, assertWritable, medicalDir, medicalMatcher, sameContent,
+} from "./medical.js";
+import type { MedicalMode } from "./medical.js";
+import { KeiriError, displayPath, isInside, resolveSafe } from "./pathguard.js";
 import { checkAmount, checkDate, looksLikeCardNumber } from "./validate.js";
 
 export const CONTACT_DIR_NAME = "確認待ち";
-export const PENDING_FILE_NAME = "確認待ち.csv";
-export const MEDICAL_DIR_NAME = "医療関係";
+export { MEDICAL_DIR_NAME, PENDING_FILE_NAME };
 export const PENDING_HEADER = [
   "receipt_id", "画像", "日付", "支払先", "金額", "確認の理由", "読めた範囲", "確認事項", "AIの候補", "撮影日時",
   "医療関係", "状態", "質問ID", "質問日", "回答", "解決日時", "登録日時", "置き換え先",
@@ -122,29 +127,81 @@ function shotTime(real: string): string {
 // ---------- pending_add ----------
 export interface PendingInput {
   path: unknown; reason: unknown; question?: unknown; date?: unknown; vendor?: unknown; amount?: unknown;
-  read_range?: unknown; candidate?: unknown; medical?: unknown;
+  read_range?: unknown; candidate?: unknown; medical?: unknown; medical_mode?: unknown;
+}
+
+const MEDICAL_PATH_LABEL = "（医療関係のため元のパスは伏せています。index で確かめてください）";
+/** OS のエラー文には元のパスが入るので、種類（EACCES など）だけにする */
+function errCode(e: unknown): string {
+  return (e as NodeJS.ErrnoException)?.code ?? "原因不明";
+}
+/** このファイルで作った文はそのまま、OS のエラーは種類だけ返す */
+function medicalError(e: unknown): string {
+  return (e as NodeJS.ErrnoException)?.code ? `処理できませんでした。記録していません: ${errCode(e)}` : (e as Error).message;
+}
+
+/**
+ * 医療関係の画像を 整理済み/医療関係 へ receipt_id の名前で置き、log.csv に残す（v0.4.3）。
+ * 上書きも削除もしない。move で記録に失敗したときは元の場所へ戻す。返り値は置いた先の実パス
+ */
+function placeMedical(cfg: Config, real: string, id: string, mode: MedicalMode): string {
+  const logPath = resolveSafe(cfg, cfg.logPath);
+  assertWritable([logPath, pendingPath(cfg)]);
+  const ext = path.extname(real).toLowerCase();
+  const dir = medicalDir(cfg);
+  fs.mkdirSync(dir, { recursive: true });
+  let dst = path.join(dir, id + ext);
+  let placed = false;
+  if (fs.existsSync(dst)) {
+    // 同じ中身の控えが既にあるときだけ続ける（コピー済み）。違う中身なら止める
+    if (!sameContent(real, dst)) throw new Error(`置き先に同じ名前の別のファイルがあります: ${displayPath(cfg, dst)}。記録していません`);
+    if (mode === "copy") placed = true;
+    else for (let n = 1; fs.existsSync(dst); n++) dst = path.join(dir, `${id}_元${n === 1 ? "" : n}${ext}`);
+  }
+  if (!placed) {
+    try {
+      if (mode === "move") fs.renameSync(real, dst);
+      else fs.copyFileSync(real, dst, fs.constants.COPYFILE_EXCL);
+    } catch (e) {
+      throw new Error(`画像を${mode === "move" ? "移せ" : "コピーでき"}ませんでした（別のドライブ・使用中など）。記録していません: ${errCode(e)}`);
+    }
+  }
+  try {
+    appendRows(logPath, LOG_HEADER, [[nowText(), MEDICAL_LOG_MODES[mode], MEDICAL_LOG_SOURCE, displayPath(cfg, dst), "ok", id]]);
+  } catch (e) {
+    if (mode === "move" && !fs.existsSync(real)) {
+      fs.renameSync(dst, real);
+      throw new Error(`log.csv に記録できなかったため、画像を元の場所に戻しました: ${errCode(e)}`);
+    }
+    throw new Error(`log.csv に記録できませんでした。元の画像はそのままです: ${errCode(e)}`);
+  }
+  return dst;
 }
 
 export function pendingAdd(cfg: Config, items: PendingInput[]) {
   if (!Array.isArray(items) || items.length === 0) throw new KeiriError("items が空です。1件以上指定してください。");
   if (items.length > 100) throw new KeiriError("一度に記録できるのは100件までです。");
   const rows = loadPending(cfg);
-  const added: Array<{ index: number; receipt_id: string; image: string; reason: string; state: string; moved_to?: string }> = [];
+  const added: Array<{ index: number; receipt_id: string; image: string; reason: string; state: string; copied_to?: string; moved_to?: string }> = [];
+  const placedNow: Array<{ id: string; file: string }> = []; // この呼び出しで置いた医療関係の画像（まだ確認待ち.csv にない）
+  const moved: Array<{ index: number; receipt_id: string; moved_to: string }> = [];
   const errors: Array<{ index: number; path: string; errors: string[] }> = [];
   const warnings: Array<{ index: number; path: string; warning: string }> = [];
   items.forEach((it, index) => {
     const input = clean(it?.path, 500);
     const errs: string[] = [];
     let real = "";
+    const reason = clean(it?.reason, 20);
+    const medical = it?.medical === true || reason === "医療関係";
+    // 医療関係は、失敗時の戻り値にも元のパスを出さない（医療機関名を含みうる）。どの項目かは index で分かる
+    const label = medical && input ? MEDICAL_PATH_LABEL : input;
     try {
       real = resolveSafe(cfg, input);
       if (!input) errs.push("path を指定してください");
-      else if (!fs.existsSync(real) || !fs.statSync(real).isFile()) errs.push(`ファイルが見つかりません: ${input}`);
+      else if (!fs.existsSync(real) || !fs.statSync(real).isFile()) errs.push(`ファイルが見つかりません: ${label}`);
     } catch (e) {
-      errs.push((e as Error).message);
+      errs.push(medical ? "path が許可フォルダの外か、使えない場所を指しています" : (e as Error).message);
     }
-    const reason = clean(it?.reason, 20);
-    const medical = it?.medical === true || reason === "医療関係";
     if (!(REASONS as readonly string[]).includes(reason)) errs.push(`reason は ${REASONS.join("・")} のどれかにしてください（受け取った値: ${reason || "空"}）`);
     let date = "";
     if (it?.date !== undefined && clean(it.date) !== "") {
@@ -158,6 +215,9 @@ export function pendingAdd(cfg: Config, items: PendingInput[]) {
       if (a.error) errs.push(a.error);
       else amount = String(a.value);
     }
+    const modeIn = clean(it?.medical_mode, 20);
+    if (modeIn && !(MEDICAL_MODES as readonly string[]).includes(modeIn)) errs.push(`medical_mode は ${MEDICAL_MODES.join(" か ")} を指定してください（受け取った値: ${modeIn}）`);
+    const medicalMode = (modeIn || "copy") as MedicalMode;
     const texts = [clean(it?.question, 500), clean(it?.vendor, 60), clean(it?.read_range, 300), clean(it?.candidate, 300)];
     // 医療関係の行は検査しない: 支払先・候補・読めた範囲・質問文は記録せず（下の medical 分岐）、確認事項は固定の文になるため。
     // v0.4.2 で意図どおりであることをテスト（v042.test.mjs）と dev_notes で明記した
@@ -166,14 +226,44 @@ export function pendingAdd(cfg: Config, items: PendingInput[]) {
     }
     if (!medical && reason !== "撮り直し" && !texts[0]) errs.push("question（利用者に聞くこと）を指定してください");
     if (errs.length) {
-      errors.push({ index, path: input, errors: errs });
+      errors.push({ index, path: label, errors: errs });
       return;
     }
     const shown = displayPath(cfg, real);
     const dup = rows.find((r) => OPEN_STATES.includes(r.状態) && !isMedical(r) && r.画像 === shown);
     if (dup) {
-      warnings.push({ index, path: shown, warning: `既に確認待ちです（${dup.receipt_id}）。記録しませんでした` });
+      warnings.push({ index, path: medical ? dup.receipt_id : shown, warning: `既に確認待ちです（${dup.receipt_id}）。記録しませんでした` });
       return;
+    }
+    if (medical) {
+      // 元の画像が残っていても二重に記録しない（元の名前は記録にないので、中身で照合する）
+      if (isInside(real, medicalDir(cfg))) {
+        warnings.push({ index, path: shown, warning: "既に医療関係のフォルダにある画像です。記録も移動もしませんでした" });
+        return;
+      }
+      let known: string | undefined;
+      try {
+        known = medicalMatcher(cfg)(real) ?? placedNow.find((p) => sameContent(real, p.file))?.id;
+      } catch (e) {
+        // 記録済みか確かめられないときは、二重記録を避けて止める
+        errors.push({ index, path: label, errors: [medicalError(e)] });
+        return;
+      }
+      if (known) {
+        const state = rows.find((r) => r.receipt_id === known)?.状態 ?? "";
+        if (medicalMode === "move") {
+          try {
+            moved.push({ index, receipt_id: known, moved_to: displayPath(cfg, placeMedical(cfg, real, known, "move")) });
+          } catch (e) {
+            errors.push({ index, path: label, errors: [medicalError(e)] });
+          }
+        } else {
+          warnings.push({ index, path: known, warning: `同じ中身の画像が記録済みです（${known}、状態: ${state}）。記録しませんでした。元の画像は元の場所に残っています` });
+        }
+        return;
+      }
+    } else if (modeIn) {
+      warnings.push({ index, path: shown, warning: "medical_mode は医療関係だけで使います。無視しました（画像は動かしていません）" });
     }
     const id = nextId(rows);
     const row = Object.fromEntries(PENDING_HEADER.map((k) => [k, ""])) as PendingRow;
@@ -183,22 +273,16 @@ export function pendingAdd(cfg: Config, items: PendingInput[]) {
     row.状態 = "確認待ち";
     row.登録日時 = nowText();
     if (medical) {
-      // 元の画像名・医療機関名などは書かない。画像は receipt_id の名前で 整理済み/医療関係 へ移す
-      const ext = path.extname(real).toLowerCase();
-      const dir = resolveSafe(cfg, path.join(cfg.outDir, MEDICAL_DIR_NAME));
-      fs.mkdirSync(dir, { recursive: true });
-      const dst = path.join(dir, id + ext);
-      if (fs.existsSync(dst)) {
-        errors.push({ index, path: input, errors: [`移動先に同じ名前のファイルがあります: ${displayPath(cfg, dst)}`] });
-        return;
-      }
+      // 元の画像名・医療機関名などは書かない。画像は receipt_id の名前で 整理済み/医療関係 へ置く（既定はコピー。元は残す）
+      let dst: string;
       try {
-        fs.renameSync(real, dst);
+        dst = placeMedical(cfg, real, id, medicalMode);
       } catch (e) {
-        errors.push({ index, path: input, errors: [`画像を移せませんでした（別のドライブ・使用中など）。記録していません: ${(e as Error).message}`] });
+        errors.push({ index, path: label, errors: [medicalError(e)] });
         return;
       }
-      row.画像 = id + ext;
+      placedNow.push({ id, file: dst });
+      row.画像 = path.basename(dst);
       row.支払先 = "医療関係";
       row.確認の理由 = "医療関係";
       row.確認事項 = `医療関係の領収書が1件あります（${id}）。台帳に入れず、対象から外してよいですか`;
@@ -206,7 +290,7 @@ export function pendingAdd(cfg: Config, items: PendingInput[]) {
       if (clean(it?.vendor) || clean(it?.candidate) || clean(it?.read_range) || clean(it?.question)) {
         warnings.push({ index, path: id, warning: "医療関係のため、支払先・候補・読めた範囲・質問文は記録していません（日付と金額だけ残します）" });
       }
-      added.push({ index, receipt_id: id, image: row.画像, reason: row.確認の理由, state: row.状態, moved_to: displayPath(cfg, dst) });
+      added.push({ index, receipt_id: id, image: row.画像, reason: row.確認の理由, state: row.状態, ...(medicalMode === "move" ? { moved_to: displayPath(cfg, dst) } : { copied_to: displayPath(cfg, dst) }) });
     } else {
       row.画像 = shown;
       row.支払先 = texts[1];
@@ -226,10 +310,15 @@ export function pendingAdd(cfg: Config, items: PendingInput[]) {
     rows.push(row);
   });
   if (added.length) savePending(cfg, rows);
+  const copied = added.some((a) => a.copied_to);
   return {
     added,
+    moved: moved.length ? moved : undefined,
     errors,
     warnings,
+    medical_note: copied
+      ? "医療関係の画像は 整理済み/医療関係/ にコピーしました。元の画像は元の場所に残っています（移動していません）。元の場所からも移したいときは、利用者の承認を得てから、同じ path に medical_mode: \"move\" を付けて pending_add を呼んでください。利用者への報告・記録には元のファイル名（医療機関名を含むことがあります）を書かないでください。"
+      : undefined,
     pending_file: displayPath(cfg, pendingPath(cfg)),
     note:
       "確認待ちは台帳に入れません。利用者がチャットにいるならその場で聞き、答えを pending_resolve で反映してください。いないとき（定時実行など）だけ question_write で質問ファイルを書きます。",
@@ -400,6 +489,19 @@ export function answersRead(cfg: Config) {
 // ---------- pending_resolve ----------
 export interface ResolveInput { receipt_id: unknown; status: unknown; answer: unknown; new_question?: unknown; replaced_by?: unknown; }
 
+/** v0.4.3: 解決しても医療関係の画像は残ることを知らせる（このツールは削除しない） */
+function medicalLeftover(cfg: Config, r: PendingRow): string[] {
+  const dir = medicalDir(cfg);
+  const left = fs.existsSync(dir)
+    ? fs.readdirSync(dir).filter((n) => n.startsWith(r.receipt_id + ".") || n.startsWith(r.receipt_id + "_")).sort().map((n) => displayPath(cfg, path.join(dir, n)))
+    : [];
+  const out = left.length
+    ? [`医療関係の画像が残っています: ${left.join("、")}。要らなければ利用者が自分で削除してください（このツールは削除しません）。`]
+    : [];
+  out.push("元の画像を移していない場合（既定）は、元の場所にも残っています。元の画像を残したまま 整理済み/医療関係/ の方だけを消すと、次の整理で同じ画像をもう一度聞くことがあります。消すときは両方を消してください。");
+  return out;
+}
+
 export function pendingResolve(cfg: Config, args: ResolveInput) {
   const id = clean(args?.receipt_id, 20);
   const status = clean(args?.status, 20);
@@ -457,13 +559,12 @@ export function pendingResolve(cfg: Config, args: ResolveInput) {
     if (status === "確定") {
       notes.push("台帳にはまだ入っていません。読み取り結果と回答で propose_names → 利用者の承認 → apply_renames → ledger_append の順に進めてください。");
       result.image = isMedical(r) ? `${cfg.outDir ? displayPath(cfg, path.join(cfg.outDir, MEDICAL_DIR_NAME, r.画像)) : r.画像}` : r.画像;
-    } else if (isMedical(r) && status === "対象外") {
-      notes.push(`台帳には入れません。画像 ${displayPath(cfg, path.join(cfg.outDir, MEDICAL_DIR_NAME, r.画像))} は不要なら利用者が自分で削除してください（このツールは削除しません）。`);
     } else if (status === "重複") {
       notes.push("同じレシートとして扱い、台帳には入れません（もう一方だけを台帳に入れてください）。");
     } else {
       notes.push("台帳には入れません。");
     }
+    if (isMedical(r) && status !== "確定") notes.push(...medicalLeftover(cfg, r));
   }
   savePending(cfg, rows);
   return { ...result, state: r.状態, question_id: r.質問ID || undefined, notes };

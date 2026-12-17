@@ -5,10 +5,11 @@ import type { Config } from "./config.js";
 import { PlanStore, applyRenames, ledgerAppend, proposeNames, scanFolder, searchLedger } from "./core.js";
 import { DOC_TYPES } from "./validate.js";
 import { readFile } from "./readfile.js";
+import { MEDICAL_MODES } from "./medical.js";
 import { REASONS, RESOLVE_STATES, answersRead, notifySetupText, pendingAdd, pendingList, pendingResolve, questionWrite } from "./pending.js";
 import { exportFreee } from "./freee.js";
 
-export const VERSION = "0.4.2";
+export const VERSION = "0.4.3";
 const DISCLAIMER = "このツールはファイル名と一覧表を整える補助です。電子帳簿保存法の要件を満たすことは保証しません。税務判断はしません。";
 const strOrNum = z.union([z.string(), z.number()]);
 
@@ -35,9 +36,9 @@ export function createServer(cfg: Config): McpServer {
     {
       title: "証憑ファイルの一覧",
       description:
-        "許可フォルダ内のレシート・請求書ファイル（PDF/JPG/PNG/HEIC）を一覧します（相対パス、サイズ、更新日時、台帳登録済みか）。読み取りのみ。最大500件。出力フォルダ「整理済み」は対象外。" + DISCLAIMER,
+        "許可フォルダ内のレシート・請求書ファイル（PDF/JPG/PNG/HEIC）を一覧します（相対パス、サイズ、更新日時、台帳登録済みか）。読み取りのみ。最大500件。medical_recorded（R0001 など）が付いたものは医療関係として記録済みで、元の画像が残っているだけなので、開かずに飛ばしてください。出力フォルダ「整理済み」は対象外。" + DISCLAIMER,
       inputSchema: {
-        subdir: z.string().optional().describe("許可フォルダからの相対パス（省略時は許可フォルダ全体）"),
+        subdir: z.string().optional().describe("許可フォルダの中からの相対パス（例: 受信。許可フォルダ自身の名前は付けない。省略時は許可フォルダ全体）"),
         recursive: z.boolean().optional().describe("サブフォルダも含めるか（既定 true）"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -70,7 +71,7 @@ export function createServer(cfg: Config): McpServer {
     {
       title: "命名案の作成（変更なし）",
       description:
-        "AIがファイルを読んで得た日付・取引先・金額・書類種別から、命名案 YYYYMMDD_取引先_金額_書類種別.拡張子 と形式エラーを返します。ファイルは変更しません。返った plan_id を利用者が承認したら apply_renames に渡します。読み取りに自信がない項目は推測せず利用者に聞いてください。日付・取引先・金額が同じもの（同じ依頼内・台帳の既存行）は warnings に「重複の可能性」を返します（エラーにはしません。続けるかは利用者に確認）。",
+        "AIがファイルを読んで得た日付・取引先・金額・書類種別から、命名案 YYYYMMDD_取引先_金額_書類種別.拡張子 と形式エラーを返します。ファイルは変更しません。返った plan_id を利用者が承認したら apply_renames に渡します。plan_id は案の中身から決まり、再起動のあとでも、同じ内容・同じ元ファイルなら同じ plan_id になります（違う plan_id なら案が変わっているので、利用者にもう一度見せて承認を得る）。読み取りに自信がない項目は推測せず利用者に聞いてください。日付・取引先・金額が同じもの（同じ依頼内・台帳の既存行）は warnings に「重複の可能性」を返します（エラーにはしません。続けるかは利用者に確認）。",
       inputSchema: {
         items: z
           .array(
@@ -157,7 +158,7 @@ export function createServer(cfg: Config): McpServer {
     {
       title: "確認待ちに記録",
       description:
-        "読めない・2通りに読める・私用か迷う・重複の疑い・科目を絞れない・撮り直しが要る・医療関係のレシートを、台帳に入れずに 整理済み/確認待ち.csv に記録します（推測で確定しないため）。receipt_id（R0001〜）を返します。医療関係（reason「医療関係」または medical: true）は、支払先を「医療関係」とし、医療機関名・元の画像名・質問文を記録せず、画像を 整理済み/医療関係/<receipt_id>.<拡張子> へ移します（日付と金額だけ残す）。reason「撮り直し」は、撮影日時と読めた範囲を添え、Googleドライブアプリの「ドキュメントをスキャン」でPDF保存し直す案内を質問に入れます。カード番号・下4桁などは書かないでください（入っていると記録しません）。",
+        "読めない・2通りに読める・私用か迷う・重複の疑い・科目を絞れない・撮り直しが要る・医療関係のレシートを、台帳に入れずに 整理済み/確認待ち.csv に記録します（推測で確定しないため）。receipt_id（R0001〜）を返します。医療関係（reason「医療関係」または medical: true）は、支払先を「医療関係」とし、医療機関名・元の画像名・質問文を記録せず、画像を 整理済み/医療関係/<receipt_id>.<拡張子> へコピーします（日付と金額だけ残す。元の画像は元の場所に残す）。medical_mode に move を指定すると元の画像を移します（元の場所から消えます）。move は利用者の承認を得たときだけ使ってください。コピーも移動も、元の名前を伏せて 整理済み/log.csv に残します。reason「撮り直し」は、撮影日時と読めた範囲を添え、Googleドライブアプリの「ドキュメントをスキャン」でPDF保存し直す案内を質問に入れます。カード番号・下4桁などは書かないでください（入っていると記録しません）。",
       inputSchema: {
         items: z.array(
           z.object({
@@ -170,10 +171,11 @@ export function createServer(cfg: Config): McpServer {
             read_range: z.string().optional().describe("読めた範囲（例: 日付と合計は読めた、品目はぼけて読めない）"),
             candidate: z.string().optional().describe("AIの候補（例: 4,460円（明細の合計））"),
             medical: z.boolean().optional().describe("医療関係（病院・歯科・薬局など）の領収書なら true"),
+            medical_mode: z.enum(MEDICAL_MODES).optional().describe("医療関係の画像の扱い。copy（既定。元の画像は残す）または move（元の場所から移す。利用者の承認を得たときだけ）"),
           }),
         ),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async (args) => run(() => pendingAdd(cfg, args.items)),
   );

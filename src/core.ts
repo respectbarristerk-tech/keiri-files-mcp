@@ -2,11 +2,12 @@
 // 外部通信なし・削除なし・子プロセスなし。読み書きは許可フォルダ配下のみ。
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Config } from "./config.js";
 import { OUT_DIR_NAME } from "./config.js";
 import { KeiriError, displayPath, isInside, resolveSafe } from "./pathguard.js";
 import { appendRows, readCsv } from "./csv.js";
+import { MEDICAL_LOG_MODES, medicalMatcher } from "./medical.js";
 import { EXTS, avoidReserved, checkAmount, checkDate, checkDocType, checkInvoiceNo, looksLikeCardNumber, sanitizePart } from "./validate.js";
 
 export const SCAN_LIMIT = 500;
@@ -77,15 +78,38 @@ function ledgerDupIndex(rows: string[][]): Map<string, string> {
 const DUP_NOTE = "日付・取引先・金額が同じです。同じ支払いの書類が2通ある（例: レシートと領収書、請求書と納品書）可能性があります。止めるかどうかは利用者に確認してください";
 
 // ---------- 1. scan_folder ----------
-export interface ScanItem { path: string; size: number; modified: string; registered: boolean; }
+export interface ScanItem { path: string; size: number; modified: string; registered: boolean; medical_recorded?: string; }
+/** v0.4.3: 見つからないときに、相対パスの書き方と実在するフォルダ（直下だけ・最大20件）を案内する */
+function folderNotFound(cfg: Config, input: string): KeiriError {
+  const parts = input.split(/[\\/]+/).filter((s) => s && s !== ".");
+  const lines = [`フォルダが見つかりません: ${input}`, "subdir は許可フォルダの中からの相対パスで指定します（許可フォルダ自身の名前は付けません。省略すると全体を見ます）。例: 受信"];
+  if (!path.isAbsolute(input) && parts.length && parts[0].toLowerCase() === path.basename(cfg.primary).toLowerCase()) {
+    const rest = parts.slice(1).join("/");
+    try {
+      const real = resolveSafe(cfg, rest);
+      if (fs.existsSync(real) && fs.statSync(real).isDirectory()) lines.push(rest ? `「${rest}」を指定してください。` : "許可フォルダ全体を見るときは subdir を省略してください。");
+    } catch {
+      /* 許可フォルダの外になる候補は案内しない */
+    }
+  }
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(cfg.primary, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name).sort((a, b) => a.localeCompare(b));
+  } catch {
+    /* 一覧が取れなくても元のエラーは返す */
+  }
+  lines.push(names.length ? `いまあるフォルダ: ${names.slice(0, 20).join("、")}${names.length > 20 ? ` ほか${names.length - 20}件` : ""}` : "許可フォルダの直下にフォルダはありません。");
+  return new KeiriError(lines.join("\n"));
+}
 export function scanFolder(cfg: Config, args: { subdir?: string; recursive?: boolean }) {
   const base = resolveSafe(cfg, args.subdir);
-  if (!fs.existsSync(base)) throw new KeiriError(`フォルダが見つかりません: ${args.subdir ?? ""}`);
+  if (!fs.existsSync(base)) throw folderNotFound(cfg, args.subdir ?? "");
   if (!fs.statSync(base).isDirectory()) throw new KeiriError(`フォルダではありません: ${args.subdir ?? ""}`);
   const recursive = args.recursive ?? true;
   const outReal = fs.existsSync(cfg.outDir) ? fs.realpathSync.native(cfg.outDir) : cfg.outDir;
   const scanningOut = isInside(base, outReal);
   const ledger = loadLedger(cfg);
+  const medicalId = medicalMatcher(cfg);
   const items: ScanItem[] = [];
   let total = 0;
   const walk = (dir: string) => {
@@ -113,6 +137,7 @@ export function scanFolder(cfg: Config, args: { subdir?: string; recursive?: boo
           size: st.size,
           modified: st.mtime.toISOString(),
           registered: ledger.originals.has(rel) || ledger.files.has(e.name.toLowerCase()),
+          medical_recorded: medicalId(full), // v0.4.3: 元の場所に残っている、記録済みの医療関係の画像（無ければ項目なし）
         });
       }
     }
@@ -139,8 +164,17 @@ interface PlanItem {
 interface Plan { id: string; created: number; items: PlanItem[]; used: boolean; }
 export class PlanStore {
   private plans = new Map<string, Plan>();
+  /**
+   * v0.4.3: plan_id は案の中身（元ファイルの場所・大きさ・更新日時、新しい名前、読み取った値）から計算する。
+   * 再起動で案が消えても、同じ内容で作り直せば同じ plan_id になり、1つでも違えば別の plan_id になる。
+   * 案をファイルに保存しない（取引先・金額の控えを増やさず、書き換えられた案を実行する心配もない）。
+   */
   add(items: PlanItem[]): string {
-    const id = randomUUID().slice(0, 8);
+    const key = items
+      .map((i) => JSON.stringify([i.source, i.size, i.mtimeMs, i.newName, i.date, i.vendor, i.amount, i.doc_type, i.invoice_no]))
+      .sort();
+    const id = createHash("sha256").update(key.join("\n")).digest("hex").slice(0, 12);
+    this.plans.delete(id);
     this.plans.set(id, { id, created: Date.now(), items, used: false });
     while (this.plans.size > 50) this.plans.delete(this.plans.keys().next().value as string);
     return id;
@@ -239,7 +273,12 @@ export function applyRenames(cfg: Config, store: PlanStore, args: { plan_id: str
   const mode = args.mode ?? "copy";
   if (mode !== "copy" && mode !== "rename") throw new KeiriError("mode は copy か rename を指定してください。");
   const plan = store.get(String(args.plan_id ?? ""));
-  if (!plan) throw new KeiriError("plan_id が見つかりません。propose_names からやり直してください（サーバー再起動でも消えます）。");
+  if (!plan) throw new KeiriError(
+    "plan_id が見つかりません（サーバーやアプリの再起動で案は消えます。ファイルは何も変更していません）。" +
+      "承認された案と同じ内容で propose_names を呼び直してください。" +
+      "返った plan_id が承認済みのものと同じなら、案の中身も元ファイルも同じです（mode も承認どおりなら実行できます）。" +
+      "違う plan_id なら案が変わっています。作り直した案を利用者にもう一度見せ、承認を得てから実行してください。",
+  );
   if (plan.used) throw new KeiriError("この plan_id は実行済みです。もう一度行う場合は propose_names からやり直してください。");
   plan.used = true;
   const outDir = guardOutDir(cfg, true);
@@ -312,6 +351,7 @@ function evidenceExists(cfg: Config, outReal: string, file: string, logRows: str
   for (const r of logRows) {
     const dst = (r[3] ?? "").replace(/^'(?=[=+\-@])/, ""); // CSV の数式対策で付いた先頭の ' を外す
     if (!dst || !/^(ok|skip)/.test(r[4] ?? "")) continue;
+    if (Object.values(MEDICAL_LOG_MODES).includes(r[1] ?? "")) continue; // v0.4.3: 医療関係の移動・コピーの記録は、台帳に載せてよい証憑の記録ではない
     if (path.basename(dst.replace(/\\/g, "/")).toLowerCase() !== key) continue;
     try {
       const real = resolveSafe(cfg, dst);
